@@ -211,7 +211,7 @@
     if (acc < FRAME_MS - 3) return;      // the 30 Hz grid on 60/90/120 Hz displays
     acc = Math.max(0, acc - FRAME_MS);
     var r0 = M._snails_retired(), t0 = performance.now();
-    var done = M._snails_tick(Math.max(2e6, Math.min(1e8, speed * 18)));   // long loads: ~18 ms a tick
+    var done = M._snails_tick(16);   // at most ~16 ms of engine time; long frames continue next tick
     var dt = performance.now() - t0, dr = M._snails_retired() - r0;
     if (dt > 3 && dr > 1e6) speed = 0.8 * speed + 0.2 * dr / dt;
     if (statsBox) stats(dt, now);
