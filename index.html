@@ -176,8 +176,16 @@
   }
 
   // ------------------------------------------------------------------- loop ------------
-  var last = 0, acc = 0;
-  function draw() {
+  // Frames are computed up to AHEAD frames before they are shown: a heavy frame of the game (an
+  // AI turn, a big explosion) borrows time from the queue instead of holding up the screen, at
+  // the cost of up to AHEAD frames (33 ms each) of extra input latency.
+  var last = 0, acc = 0, AHEAD = 2, queue = [], spare = [];
+  function grab() {   // the frame the engine just finished, as RGBA, onto the queue
+    var p = M._snails_rgba(), img = spare.pop() || new ImageData(W, H);
+    img.data.set(M.HEAPU8.subarray(p, p + W * H * 4));
+    queue.push(img);
+  }
+  function drawLive() {   // the engine's screen as it is (progress during long loads)
     var p = M._snails_rgba();
     if (!image || image.data.buffer !== M.HEAPU8.buffer || image._p !== p) {
       image = new ImageData(new Uint8ClampedArray(M.HEAPU8.buffer, p, W * H * 4), W, H);
@@ -188,13 +196,13 @@
   var busyTicks = 0;
   // ?stats: engine milliseconds per tick (p50 / p99 / max over 2 s) in the corner.
   var statsBox = /[?&]stats/.test(location.search) ? document.getElementById('stats') : null;
-  // Also: ticks that ended with the frame unfinished (it carried on in the next tick), guest
-  // instructions per second, JIT windows, and calls into JIT code that found no block.
-  var tickMs = [], statsAt = 0, carried = 0, ran = 0, missAt = 0;
-  function stats(dt, now, done, st, dr) {
+  // Also: 30 Hz slots with no new frame to show (stalls; level loads count too), guest
+  // instructions per ms of engine time, JIT windows, and calls into JIT code that found no block.
+  var tickMs = [], statsAt = 0, stalls = 0, ran = 0, missAt = 0;
+  function stats(dt, now, stalled, dr) {
     tickMs.push(dt);
     ran += dr;
-    if (!done && (st & 1)) carried++;
+    if (stalled) stalls++;
     if (now - statsAt < 2000) return;
     var v = tickMs.slice().sort(function (a, b) { return a - b; });
     function q(p) { return v[Math.min(v.length - 1, Math.floor(p * (v.length - 1)))].toFixed(1); }
@@ -202,12 +210,12 @@
     v.forEach(function (x) { busy += x; });
     var jit = M._snails_jit(0), miss = M._snails_jit(2);
     statsBox.textContent = (jit >= 0 ? 'jit ' + jit + ' miss ' + (miss - missAt) + ' ' : '') + (tailCalls ? 'tc ' : '') +
-      v.length + ' ticks p50 ' + q(0.5) + ' p99 ' + q(0.99) + ' max ' + q(1) + ' ms, carried ' + carried + ', ' +
+      v.length + ' ticks p50 ' + q(0.5) + ' p99 ' + q(0.99) + ' max ' + q(1) + ' ms, stalls ' + stalls + ', ' +
       Math.round(ran / Math.max(1, busy) / 1000) + 'M/s';
     statsAt = now;
     missAt = miss;
     tickMs = [];
-    carried = 0;
+    stalls = 0;
     ran = 0;
   }
   function frame(now) {
@@ -220,13 +228,27 @@
     if (acc > 200) acc = FRAME_MS;       // after a stall: one tick, no catch-up burst
     if (acc < FRAME_MS - 3) return;      // the 30 Hz grid on 60/90/120 Hz displays
     acc = Math.max(0, acc - FRAME_MS);
-    var r0 = M._snails_retired(), t0 = performance.now();
-    var done = M._snails_tick(22);   // at most ~22 ms of engine time; longer frames carry on next tick
+    var stalled = !queue.length && (M._snails_state() & 16);
+    if (queue.length) {
+      var img = queue.shift();
+      ctx2d.putImageData(img, 0, 0);
+      spare.push(img);
+    }
+    // Then compute until AHEAD frames wait or ~22 ms of engine time are spent (a frame that
+    // needs more carries on in the next slot).
+    var r0 = M._snails_retired(), t0 = performance.now(), st = M._snails_state();
+    for (var n = 0; n < 8 && queue.length < AHEAD && !(st & 6); n++) {
+      var left = 22 - (performance.now() - t0);
+      if (left < 2) break;
+      var done = M._snails_tick(left);
+      st = M._snails_state();
+      if (done) grab();
+      else if (st & 1) break;   // out of time with the frame unfinished
+    }
     var dt = performance.now() - t0, dr = M._snails_retired() - r0;
-    var st = M._snails_state();
-    if (statsBox) stats(dt, now, done, st, dr);
-    busyTicks = (st & 1) ? busyTicks + 1 : 0;
-    if (done || busyTicks > 3) draw();
+    if (statsBox) stats(dt, now, stalled, dr);
+    busyTicks = (st & 1) && !queue.length ? busyTicks + 1 : 0;
+    if (busyTicks > 3) drawLive();
     pumpAudio();
     if (st & 8) storeSave();
     if (st & 4) {
