@@ -195,8 +195,9 @@
     statsAt = now;
     var v = tickMs.slice().sort(function (a, b) { return a - b; });
     function q(p) { return v[Math.min(v.length - 1, Math.floor(p * (v.length - 1)))].toFixed(1); }
-    statsBox.textContent = (tailCalls ? 'tc ' : '') + v.length + ' ticks  p50 ' + q(0.5) + '  p99 ' + q(0.99) +
-      '  max ' + q(1) + ' ms  ' + Math.round(speed / 1000) + 'M/s';
+    var jit = M._snails_jit();
+    statsBox.textContent = (jit >= 0 ? 'jit ' + jit + ' ' : '') + (tailCalls ? 'tc ' : '') + v.length +
+      ' ticks  p50 ' + q(0.5) + '  p99 ' + q(0.99) + '  max ' + q(1) + ' ms  ' + Math.round(speed / 1000) + 'M/s';
     tickMs = [];
   }
   function frame(now) {
@@ -237,7 +238,8 @@
 
   // ------------------------------------------------------------------- start -----------
   var FILES = ['Snails480x320.prc', 'SnailsCDataDB480.pdb', 'SnailsDDataDB480x320.pdb'];
-  // Browsers with WebAssembly tail calls get the faster threaded interpreter.
+  // Browsers with WebAssembly tail calls get the faster threaded interpreter (for code the JIT
+  // has not compiled yet).
   var tailCalls = WebAssembly.validate(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, 1, 4, 1, 96, 0, 0,
                                                        3, 2, 1, 0, 10, 6, 1, 4, 0, 18, 0, 11]));
   var script = document.createElement('script');
@@ -256,6 +258,7 @@
         lens.push(b.length);
       });
       var clock = 10000 + (Math.floor(Date.now() / 1000) % 100000) * 7;
+      M._snails_options(/[?&]nojit/.test(location.search) ? 0 : 1);   // ?nojit: interpreter only
       var ok = M._snails_boot(ptrs[0], lens[0], ptrs[1], lens[1], ptrs[2], lens[2], ptrs[3], lens[3], clock);
       ptrs.forEach(function (p) { M._snails_free(p); });
       if (!ok) { show('Cannot start: ' + M.UTF8ToString(M._snails_error())); return; }
