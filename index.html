@@ -234,11 +234,11 @@
       ctx2d.putImageData(img, 0, 0);
       spare.push(img);
     }
-    // Then compute until AHEAD frames wait or ~22 ms of engine time are spent (a frame that
-    // needs more carries on in the next slot).
+    // Then compute until AHEAD frames wait or ~26 ms of engine time are spent (a frame that
+    // needs more carries on in the next slot; the rest of the 33 ms is for drawing and input).
     var r0 = M._snails_retired(), t0 = performance.now(), st = M._snails_state();
     for (var n = 0; n < 8 && queue.length < AHEAD && !(st & 6); n++) {
-      var left = 22 - (performance.now() - t0);
+      var left = 26 - (performance.now() - t0);
       if (left < 2) break;
       var done = M._snails_tick(left);
       st = M._snails_state();
