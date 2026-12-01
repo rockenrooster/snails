@@ -1,0 +1,255 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+<meta name="theme-color" content="#000000">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Snails">
+<link rel="apple-touch-icon" href="icon-180.png">
+<link rel="icon" href="icon-192.png">
+<link rel="manifest" href="manifest.webmanifest">
+<title>Snails</title>
+<style>
+  html, body {
+    margin: 0; height: 100%; background: #000; overflow: hidden;
+    touch-action: none; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none;
+  }
+  #screen {
+    position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%);
+    touch-action: none; image-rendering: auto; background: #000;
+  }
+  #msg {
+    position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
+    padding: 24px; box-sizing: border-box; text-align: center; color: #fff;
+    font: 600 16px system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; pointer-events: none;
+  }
+  #hint {
+    position: absolute; left: 0; right: 0; bottom: 12px; text-align: center; color: #fff; opacity: 0;
+    font: 600 14px system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; pointer-events: none;
+    transition: opacity 1s;
+  }
+</style>
+</head>
+<body>
+<canvas id="screen" width="480" height="320"></canvas>
+<div id="msg">Loading Snails...</div>
+<div id="hint">For full screen: Share, then Add to Home Screen</div>
+<script>
+(function () {
+  'use strict';
+  var W = 480, H = 320, FRAME_MS = 1000 / 30, RATE = 22050;
+  var canvas = document.getElementById('screen');
+  var ctx2d = canvas.getContext('2d', { alpha: false });
+  var msg = document.getElementById('msg');
+  var root = document.documentElement;
+  var M = null;            // the wasm module
+  var image = null;        // ImageData over wasm memory
+  var stopped = false;
+
+  function show(text) { msg.textContent = text; msg.style.display = text ? 'flex' : 'none'; }
+
+  // 3:2, as large as the window allows (inside the notch-safe area).
+  function layout() {
+    var w = window.innerWidth, h = window.innerHeight;
+    var s = Math.min(w / W, h / H);
+    canvas.style.width = Math.floor(W * s) + 'px';
+    canvas.style.height = Math.floor(H * s) + 'px';
+  }
+  window.addEventListener('resize', layout);
+  layout();
+
+  // Full screen on a touch screen at the first touch (and again after leaving it), sideways where
+  // the browser allows.  iPhone Safari has no Fullscreen API for a page: point it at the home screen.
+  var touchScreen = matchMedia('(pointer: coarse)').matches;
+  var standalone = navigator.standalone || matchMedia('(display-mode: fullscreen), (display-mode: standalone)').matches;
+  function fullscreen() {
+    if (!touchScreen || standalone || document.fullscreenElement || document.webkitFullscreenElement) return;
+    var req = root.requestFullscreen || root.webkitRequestFullscreen;
+    if (!req) return;
+    var p = req.call(root, { navigationUI: 'hide' });
+    if (p && p.then) p.then(function () {
+      if (screen.orientation && screen.orientation.lock) screen.orientation.lock('landscape').catch(function () {});
+    }).catch(function () {});
+  }
+  if (touchScreen && !standalone && !(root.requestFullscreen || root.webkitRequestFullscreen)) {
+    var hint = document.getElementById('hint');
+    hint.style.opacity = 1;
+    setTimeout(function () { hint.style.opacity = 0; }, 6000);
+  }
+
+  // ------------------------------------------------------------------- audio -----------
+  // The engine mixes 22050 Hz mono blocks; they are scheduled ~150 ms ahead as AudioBuffers.
+  var actx = null, nextT = 0;
+  function startAudio() {
+    if (!actx) {
+      var AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) return;
+      actx = new AC();
+      nextT = 0;
+    }
+    if (actx.state === 'suspended' && !document.hidden) actx.resume();
+  }
+  function pumpAudio() {
+    if (!actx || actx.state !== 'running') return;
+    var now = actx.currentTime;
+    if (nextT < now + 0.01) nextT = now + 0.06;   // (re)start with a small lead
+    while (nextT - now < 0.15) {
+      M._snails_audio(3072);
+      var n = M._snails_take_audio(1024);
+      if (!n) break;
+      var buf = actx.createBuffer(1, n, RATE);
+      var ch = buf.getChannelData(0);
+      var pcm = new Int16Array(M.HEAP16.buffer, M._snails_pcm(), n);
+      for (var i = 0; i < n; i++) ch[i] = pcm[i] / 32768;
+      var src = actx.createBufferSource();
+      src.buffer = buf;
+      src.connect(actx.destination);
+      src.start(nextT);
+      nextT += n / RATE;
+    }
+  }
+
+  // ------------------------------------------------------------------- input -----------
+  var penId = null;
+  function penAt(e, kind) {
+    var r = canvas.getBoundingClientRect();
+    var x = Math.floor((e.clientX - r.left) * W / r.width), y = Math.floor((e.clientY - r.top) * H / r.height);
+    M._snails_pen(Math.max(0, Math.min(W - 1, x)), Math.max(0, Math.min(H - 1, y)), kind);
+  }
+  canvas.addEventListener('pointerdown', function (e) {
+    startAudio();
+    if (!M || penId !== null) return;
+    penId = e.pointerId;
+    try { canvas.setPointerCapture(e.pointerId); } catch (err) {}
+    penAt(e, 1);
+    e.preventDefault();
+  });
+  canvas.addEventListener('pointermove', function (e) {
+    if (M && e.pointerId === penId) penAt(e, 4);
+  });
+  function penUp(e) {
+    if (!M || e.pointerId !== penId) return;
+    penAt(e, 2);
+    penId = null;
+  }
+  canvas.addEventListener('pointerup', penUp);
+  canvas.addEventListener('pointercancel', penUp);
+  window.addEventListener('pointerup', function (e) { if (e.pointerType === 'touch') fullscreen(); }, true);
+  window.addEventListener('touchend', fullscreen, true);
+  window.addEventListener('contextmenu', function (e) { e.preventDefault(); });
+
+  var KEYS = { ArrowUp: 1, KeyW: 1, ArrowDown: 2, KeyS: 2, ArrowLeft: 3, KeyA: 3, ArrowRight: 4, KeyD: 4,
+               Enter: 5, NumpadEnter: 5, Space: 5, Digit1: 7, Digit2: 8, Digit3: 9, Digit4: 10 };
+  window.addEventListener('keydown', function (e) {
+    startAudio();
+    var k = KEYS[e.code];
+    if (!M || !k) return;
+    if (!e.repeat) M._snails_key(k, 1);
+    e.preventDefault();
+  });
+  window.addEventListener('keyup', function (e) {
+    var k = KEYS[e.code];
+    if (M && k) { M._snails_key(k, 0); e.preventDefault(); }
+  });
+
+  // ------------------------------------------------------------------- saves -----------
+  function loadSave() {
+    try {
+      var s = localStorage.getItem('snails.sav');
+      if (!s) return new Uint8Array(0);
+      var bin = atob(s), out = new Uint8Array(bin.length);
+      for (var i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+      return out;
+    } catch (e) { return new Uint8Array(0); }
+  }
+  function storeSave() {
+    var n = M._snails_take_save();
+    var bytes = M.HEAPU8.subarray(M._snails_save_data(), M._snails_save_data() + n);
+    var s = '';
+    for (var i = 0; i < bytes.length; i++) s += String.fromCharCode(bytes[i]);
+    try { localStorage.setItem('snails.sav', btoa(s)); } catch (e) {}
+  }
+
+  // ------------------------------------------------------------------- loop ------------
+  var last = 0, acc = 0, speed = 60000;   // guest instructions per ms (measured)
+  function draw() {
+    var p = M._snails_rgba();
+    if (!image || image.data.buffer !== M.HEAPU8.buffer || image._p !== p) {
+      image = new ImageData(new Uint8ClampedArray(M.HEAPU8.buffer, p, W * H * 4), W, H);
+      image._p = p;
+    }
+    ctx2d.putImageData(image, 0, 0);
+  }
+  var busyTicks = 0;
+  function frame(now) {
+    if (stopped) return;
+    requestAnimationFrame(frame);
+    if (document.hidden) { last = now; return; }
+    if (!last) last = now;
+    acc += now - last;
+    last = now;
+    if (acc > 200) acc = FRAME_MS;       // after a stall: one tick, no catch-up burst
+    if (acc < FRAME_MS - 3) return;      // the 30 Hz grid on 60/90/120 Hz displays
+    acc = Math.max(0, acc - FRAME_MS);
+    var r0 = M._snails_retired(), t0 = performance.now();
+    var done = M._snails_tick(Math.max(2e6, Math.min(1e8, speed * 18)));   // long loads: ~18 ms a tick
+    var dt = performance.now() - t0, dr = M._snails_retired() - r0;
+    if (dt > 3 && dr > 1e6) speed = 0.8 * speed + 0.2 * dr / dt;
+    var st = M._snails_state();
+    busyTicks = (st & 1) ? busyTicks + 1 : 0;
+    if (done || busyTicks > 3) draw();
+    pumpAudio();
+    if (st & 8) storeSave();
+    if (st & 4) {
+      stopped = true;
+      show('Snails stopped: ' + M.UTF8ToString(M._snails_error()));
+    } else if (st & 2) {
+      stopped = true;
+      if (actx) actx.suspend();
+      show('Thanks for playing Snails. Tap to play again.');
+      msg.style.pointerEvents = 'auto';
+      msg.addEventListener('click', function () { location.reload(); });
+    }
+  }
+  document.addEventListener('visibilitychange', function () {
+    if (!actx) return;
+    if (document.hidden) actx.suspend(); else actx.resume();
+  });
+
+  // ------------------------------------------------------------------- start -----------
+  var FILES = ['Snails480x320.prc', 'SnailsCDataDB480.pdb', 'SnailsDDataDB480x320.pdb'];
+  // Browsers with WebAssembly tail calls get the faster threaded interpreter.
+  var tailCalls = WebAssembly.validate(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, 1, 4, 1, 96, 0, 0,
+                                                       3, 2, 1, 0, 10, 6, 1, 4, 0, 18, 0, 11]));
+  var script = document.createElement('script');
+  script.src = tailCalls ? 'snails.js' : 'snails-compat.js';
+  script.onload = function () {
+    Promise.all([Snails()].concat(FILES.map(function (f) {
+      return fetch(f).then(function (r) { if (!r.ok) throw new Error(f + ': ' + r.status); return r.arrayBuffer(); });
+    }))).then(function (all) {
+      M = all[0];
+      var ptrs = [], lens = [];
+      var blobs = all.slice(1).map(function (b) { return new Uint8Array(b); }).concat([loadSave()]);
+      blobs.forEach(function (b) {
+        var p = M._snails_alloc(Math.max(1, b.length));
+        M.HEAPU8.set(b, p);
+        ptrs.push(p);
+        lens.push(b.length);
+      });
+      var clock = 10000 + (Math.floor(Date.now() / 1000) % 100000) * 7;
+      var ok = M._snails_boot(ptrs[0], lens[0], ptrs[1], lens[1], ptrs[2], lens[2], ptrs[3], lens[3], clock);
+      ptrs.forEach(function (p) { M._snails_free(p); });
+      if (!ok) { show('Cannot start: ' + M.UTF8ToString(M._snails_error())); return; }
+      show('');
+      requestAnimationFrame(frame);
+    }).catch(function (e) { show('Cannot load Snails: ' + e.message); });
+  };
+  script.onerror = function () { show('Cannot load the game code.'); };
+  document.body.appendChild(script);
+})();
+</script>
+</body>
+</html>
